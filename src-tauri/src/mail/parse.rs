@@ -1,6 +1,8 @@
 //! Conversion of fetched IMAP data into database rows via `mail-parser`.
 
 use crate::db::models::{Address, NewMessage};
+use std::borrow::Cow;
+
 use mail_parser::{Addr, HeaderName, HeaderValue, MessageParser, MimeHeaders, PartType};
 
 fn convert_addr(a: &Addr) -> Option<Address> {
@@ -211,25 +213,35 @@ pub fn parse_body(raw: &[u8]) -> ParsedBody {
     }
 }
 
+/// Body parts in order, as one; `None` when there are none.
+fn join_parts<'a>(parts: impl Iterator<Item = Cow<'a, str>>) -> Option<String> {
+    let parts: Vec<Cow<'a, str>> = parts.collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
-    let html = parsed.body_html(0).map(|s| s.to_string());
+    // Every body part, not just the first: Apple Mail splits the HTML around an
+    // attachment, and the part after it carries the quoted thread — with any
+    // comments written into it. Parts that aren't text (an inline image listed
+    // among them) have no body here and drop out.
+    let html = join_parts((0..parsed.html_body.len()).filter_map(|i| parsed.body_html(i)));
     // `body_text` falls back to converting the HTML part, and that conversion
     // already skips `<style>` — CSS arriving through it is CSS the message
-    // deliberately shows, so only the sender's own text part is cleaned.
-    let own_text_part = matches!(
-        parsed.text_part(0).map(|p| &p.body),
-        Some(PartType::Text(_))
-    );
-    let text = parsed
-        .body_text(0)
-        .map(|s| {
+    // deliberately shows, so only the sender's own text parts are cleaned.
+    let text = join_parts((0..parsed.text_body.len()).filter_map(|i| {
+        let own_text_part = matches!(
+            parsed.text_part(i as u32).map(|p| &p.body),
+            Some(PartType::Text(_))
+        );
+        parsed.body_text(i).map(|s| {
             if own_text_part {
-                strip_css(&s)
+                Cow::Owned(strip_css(&s))
             } else {
-                s.into_owned()
+                s
             }
         })
-        .or_else(|| html.as_deref().map(html_to_text));
+    }))
+    .or_else(|| html.as_deref().map(html_to_text));
 
     let snippet = text.as_deref().map(make_snippet).unwrap_or_default();
 
@@ -237,6 +249,18 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
         .attachments()
         .map(|part| {
             let content_type = part.content_type();
+            let content_id = part.content_id().map(|s| s.to_string());
+            // Hidden from the attachment list only when it can show up in the
+            // body: an image, or a part the HTML points at by `cid:`. Apple
+            // Mail sends PDFs as `inline` too, and those are what the mail is
+            // about — never something to tuck away like a signature logo.
+            //
+            // A nameless text part (an invite's `text/calendar`, Gmail's AMP
+            // variant) is another rendering of the message, not a file either.
+            let ctype = content_type.map(|ct| ct.ctype().to_ascii_lowercase());
+            let displayable = ctype.as_deref() == Some("image")
+                || content_id.as_deref().is_some_and(|c| !c.is_empty())
+                || (ctype.as_deref() == Some("text") && part.attachment_name().is_none());
             ParsedAttachment {
                 filename: part.attachment_name().map(|s| s.to_string()),
                 mime_type: content_type.map(|ct| match ct.subtype() {
@@ -244,10 +268,11 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
                     None => ct.ctype().to_string(),
                 }),
                 size: part.contents().len() as i64,
-                content_id: part.content_id().map(|s| s.to_string()),
-                is_inline: part
-                    .content_disposition()
-                    .is_none_or(|d| !d.is_attachment()),
+                content_id,
+                is_inline: displayable
+                    && part
+                        .content_disposition()
+                        .is_none_or(|d| !d.is_attachment()),
                 data: part.contents().to_vec(),
             }
         })
@@ -607,6 +632,67 @@ pub fn make_snippet(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_inline_pdf_is_an_attachment_but_a_logo_is_not() {
+        let raw = concat!(
+            "From: a@x.ch\r\nTo: b@y.ch\r\nSubject: PV\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n",
+            "--MIX\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>PV attached <img src=\"cid:logo@x\"></p>\r\n",
+            "--MIX\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n",
+            "Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n",
+            "--MIX\r\nContent-Type: application/pdf; name=PV.pdf\r\n",
+            "Content-Disposition: inline; filename=PV.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n",
+            "--MIX\r\nContent-Type: text/calendar; method=REQUEST\r\n",
+            "Content-Disposition: inline\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            "--MIX--\r\n"
+        );
+        let b = parse_body(raw.as_bytes());
+        let hidden = |mime: &str| {
+            b.attachments
+                .iter()
+                .find(|a| a.mime_type.as_deref() == Some(mime))
+                .map(|a| a.is_inline)
+        };
+        assert_eq!(hidden("application/pdf"), Some(false), "the PV is listed");
+        assert_eq!(
+            hidden("image/png"),
+            Some(true),
+            "the logo stays in the body"
+        );
+        assert_eq!(
+            hidden("text/calendar"),
+            Some(true),
+            "an invite is not a file"
+        );
+    }
+
+    #[test]
+    fn a_body_split_around_an_attachment_is_read_whole() {
+        let raw = concat!(
+            "From: a@x.ch\r\nTo: b@y.ch\r\nSubject: Re: PV\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"ALT\"\r\n\r\n",
+            "--ALT\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Notes in pink.\r\n\r\n> On 11 Dec, Dorian wrote:\r\n> PV\r\n",
+            "--ALT\r\nContent-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n",
+            "--MIX\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><body><div>Notes in pink.</div></body></html>\r\n",
+            "--MIX\r\nContent-Disposition: inline; filename=a.xlsx\r\n",
+            "Content-Type: application/vnd.ms-excel; name=a.xlsx\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n",
+            "--MIX\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><body><blockquote type=\"cite\">On 11 Dec, Dorian wrote:<br>PV <span style=\"color:#ff00ff\">comment</span></blockquote></body></html>\r\n",
+            "--MIX--\r\n--ALT--\r\n"
+        );
+        // Apple Mail splits the HTML around an attachment; the quoted thread —
+        // and whatever was written into it — lives in the part after it.
+        let b = parse_body(raw.as_bytes());
+        let html = b.html.expect("html body");
+        assert!(html.contains("Notes in pink."));
+        assert!(html.contains("<span style=\"color:#ff00ff\">comment</span>"));
+        assert!(html.find("Notes in pink.").unwrap() < html.find("comment").unwrap());
+        assert_eq!(b.attachments.len(), 1);
+    }
+
     use super::*;
 
     fn headers(raw: &str) -> NewMessage {

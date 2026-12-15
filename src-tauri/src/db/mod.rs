@@ -28,6 +28,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_account_imap_user.sql"),
     include_str!("migrations/0016_redecode_cjk.sql"),
     include_str!("migrations/0017_draft_html.sql"),
+    include_str!("migrations/0018_refetch_split_bodies.sql"),
+    include_str!("migrations/0019_refetch_split_bodies_more.sql"),
+    include_str!("migrations/0020_inline_files_are_attachments.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth
