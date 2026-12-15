@@ -4,14 +4,18 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { ui } from "../lib/stores/ui.svelte";
   import { t } from "../lib/i18n/index.svelte";
+  import { foldQuote } from "../lib/quote-fold";
   import type { LinkFlag } from "../lib/types";
 
   let {
     html,
     security = null,
+    foldQuotes = false,
     onHoverUrl,
   }: {
     html: string;
+    /** Fold the quoted history of a reply under a "show" toggle. */
+    foldQuotes?: boolean;
     /** Per-link phishing verdicts from the backend, keyed by raw href. */
     security?: LinkFlag[] | null;
     /** Reports the real destination under the cursor (null = left links). */
@@ -111,8 +115,13 @@
       "#ffffff"
     );
   });
+  const shownHtml = $derived(
+    foldQuotes
+      ? foldQuote(html, (open) => t(open ? "reading.quote_hide" : "reading.quote_show"))
+      : html,
+  );
   const srcdoc = $derived(
-    buildDoc(html, ui.effective === "dark" && !ownColors, ownColors, surface),
+    buildDoc(shownHtml, ui.effective === "dark" && !ownColors, ownColors, surface),
   );
 
   function hasOwnColors(body: string): boolean {
@@ -175,6 +184,19 @@
   table { max-width: 100%; }
   blockquote { margin: 8px 0 8px 2px; padding-left: 12px; border-left: 2px solid ${colors.quoteBorder}; color: ${colors.quoteText}; }
   pre.skim-plain { white-space: pre-wrap; font: inherit; margin: 0; }
+  /* The folded quoted history: a quiet pill, the thread unfolds under it. */
+  details.skim-quote { margin: 12px 0 0; }
+  details.skim-quote > summary {
+    display: inline-block; list-style: none; cursor: pointer; user-select: none;
+    font-size: 12px; line-height: 1.8; padding: 0 10px; border-radius: 10px;
+    color: ${colors.quoteText}; border: 1px solid ${colors.quoteBorder};
+  }
+  details.skim-quote > summary::-webkit-details-marker { display: none; }
+  details.skim-quote > summary:hover { color: ${colors.text}; }
+  details.skim-quote > summary .hide,
+  details.skim-quote[open] > summary .show { display: none; }
+  details.skim-quote[open] > summary .hide { display: inline; }
+  details.skim-quote[open] > summary { margin-bottom: 8px; }
   /* Right-to-left text (Persian, Arabic, Hebrew). Where the mail doesn't say
      which way it runs, each paragraph takes its direction — and its
      alignment — from its own first letter, so a Persian line reads and sits

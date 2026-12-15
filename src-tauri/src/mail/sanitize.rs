@@ -127,6 +127,11 @@ fn filter_style(value: &str) -> Option<String> {
     }
 }
 
+/// Classes mail clients mark a quoted thread with (Gmail, Thunderbird).
+const QUOTE_CLASSES: &[&str] = &["gmail_quote", "gmail_quote_container", "moz-cite-prefix"];
+/// Ids Outlook marks the start of a quoted thread with.
+const QUOTE_IDS: &[&str] = &["appendonsend", "divRplyFwdMsg"];
+
 /// Resolve a `cid:` reference to the URL served by the `skim-cid` protocol.
 /// (On Windows, Tauri custom protocols are exposed as `http://<scheme>.localhost/`.)
 pub fn cid_url(message_id: i64, content_id: &str) -> String {
@@ -271,7 +276,8 @@ fn clean_html(
     builder
         .tags(tags)
         .clean_content_tags(["script", "style", "svg", "math", "head", "title"].into())
-        .generic_attributes(["style", "align", "valign", "dir"].into())
+        .generic_attributes(["style", "align", "valign", "dir", "class", "id"].into())
+        .add_tag_attributes("blockquote", ["type"])
         .add_tag_attributes("a", ["href", "title"])
         .add_tag_attributes("img", ["src", "alt", "width", "height", "border"])
         .add_tag_attributes("td", ["colspan", "rowspan", "width", "height", "bgcolor"])
@@ -288,6 +294,19 @@ fn clean_html(
         .attribute_filter(move |element, attribute, value| {
             if attribute == "style" {
                 return filter_style(value).map(Cow::Owned);
+            }
+            // Classes and ids only as the marks mail clients put on a quoted
+            // thread, which the reader folds away; nothing else, so a mail
+            // can't hook into the reader's own styles.
+            if attribute == "class" {
+                let kept: Vec<&str> = value
+                    .split_ascii_whitespace()
+                    .filter(|c| QUOTE_CLASSES.contains(c))
+                    .collect();
+                return (!kept.is_empty()).then(|| Cow::Owned(kept.join(" ")));
+            }
+            if attribute == "id" {
+                return QUOTE_IDS.contains(&value).then_some(Cow::Borrowed(value));
             }
             if element == "a" && attribute == "href" {
                 let lower = value.trim().to_lowercase();
@@ -346,6 +365,16 @@ pub(crate) fn linkify(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quote_marks_survive_and_nothing_else_does() {
+        let html = r#"<div class="gmail_quote evil" id="divRplyFwdMsg"><blockquote type="cite" class="x">q</blockquote><p id="other" class="pwn">p</p></div>"#;
+        let out = super::sanitize_email_html(html, 1, false).html;
+        assert!(out.contains(r#"class="gmail_quote""#));
+        assert!(out.contains(r#"id="divRplyFwdMsg""#));
+        assert!(out.contains(r#"<blockquote type="cite">"#));
+        assert!(!out.contains("evil") && !out.contains("pwn") && !out.contains("other"));
+    }
+
     use super::*;
 
     #[test]

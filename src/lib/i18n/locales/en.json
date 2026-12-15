@@ -99,6 +99,8 @@
   "reading.to_me": "to me",
   "reading.you": "You",
   "reading.earlier": "Earlier in thread ({n})",
+  "reading.quote_show": "Show quoted text",
+  "reading.quote_hide": "Hide quoted text",
   "reading.later": "Later in thread ({n})",
   "reading.reply": "Reply",
   "reading.reply_all": "Reply all",

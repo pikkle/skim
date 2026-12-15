@@ -92,6 +92,8 @@
   "reading.to_me": "à moi",
   "reading.you": "Vous",
   "reading.earlier": "Plus tôt dans le fil ({n})",
+  "reading.quote_show": "Afficher l'historique",
+  "reading.quote_hide": "Masquer l'historique",
   "reading.later": "Plus tard dans le fil ({n})",
   "reading.reply": "Répondre",
   "reading.reply_all": "Répondre à tous",

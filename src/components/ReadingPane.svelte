@@ -771,6 +771,7 @@
         <div class="body">
           <HtmlViewer
             html={body.html}
+            foldQuotes
             security={body.security?.links}
             onHoverUrl={(u) => (hoverUrl = u)}
           />
