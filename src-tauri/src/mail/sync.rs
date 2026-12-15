@@ -2476,11 +2476,13 @@ impl Engine {
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
             .await?;
 
+        let html = self.outgoing_html(&draft).await?;
         let raw = smtp::build_message(
             &self.account,
             &draft,
             &refs,
             &attachments,
+            html.as_ref(),
             imap_message_id.as_deref(),
             false,
         )?;
@@ -2507,6 +2509,52 @@ impl Engine {
         let _ = self.app.emit("drafts:updated", json!({}));
         let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
         Ok(sent_folder_id)
+    }
+
+    /// The HTML twin of a draft written in the HTML composer, with the inline
+    /// images of the original it quotes. An image missing from the cache is
+    /// left out rather than failing the send.
+    async fn outgoing_html(
+        &self,
+        draft: &crate::db::drafts::Draft,
+    ) -> Result<Option<smtp::HtmlPart>> {
+        let Some(body_html) = draft.body_html.clone() else {
+            return Ok(None);
+        };
+        let original_id = draft.reply_to_message_id;
+        let found = self
+            .db
+            .call(move |conn| {
+                let (html, cids) = crate::mail::quote::wire_html(&body_html);
+                let mut files = Vec::new();
+                if let Some(original_id) = original_id {
+                    for cid in cids {
+                        if let Some(file) = bodies::get_attachment_by_cid(conn, original_id, &cid)?
+                        {
+                            if let Some(path) = file.cache_path {
+                                files.push((cid, file.mime_type, path));
+                            }
+                        }
+                    }
+                }
+                Ok(Some((html, files)))
+            })
+            .await?;
+        let Some((html, files)) = found else {
+            return Ok(None);
+        };
+        let mut inline = Vec::new();
+        for (content_id, mime_type, path) in files {
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => inline.push(smtp::InlineImage {
+                    content_id,
+                    mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+                    bytes,
+                }),
+                Err(e) => tracing::warn!(error = %e, "cannot read inline image for quote"),
+            }
+        }
+        Ok(Some(smtp::HtmlPart { html, inline }))
     }
 
     /// Build threading headers (In-Reply-To/References) for an outgoing message
@@ -2579,11 +2627,13 @@ impl Engine {
             .db
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
             .await?;
+        let html = self.outgoing_html(&draft).await?;
         let raw = smtp::build_message(
             &self.account,
             &draft,
             &refs,
             &attachments,
+            html.as_ref(),
             Some(&imap_message_id),
             true,
         )?;

@@ -183,7 +183,10 @@ export interface Draft {
   cc: string;
   bcc: string;
   subject: string;
+  /** Plain-text twin of `bodyHtml`. */
   body: string;
+  /** The composer's HTML; null for a draft that only has text. */
+  bodyHtml: string | null;
   /** The local message id this draft mirrors, when opened from the Drafts
    *  folder; null for ordinary local-only drafts. */
   originMessageId: number | null;

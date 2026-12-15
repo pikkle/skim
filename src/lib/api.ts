@@ -139,6 +139,7 @@ export const api = {
   getReplyTemplate: (messageId: number, mode: "reply" | "reply_all" | "forward") =>
     invoke<Draft>("get_reply_template", { messageId, mode }),
   sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
+  sanitizePaste: (html: string) => invoke<string>("sanitize_paste", { html }),
   addDraftAttachment: (
     draftId: number,
     filename: string,

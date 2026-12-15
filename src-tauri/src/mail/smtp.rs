@@ -46,6 +46,40 @@ pub fn signature_block(signature: Option<&str>) -> String {
     }
 }
 
+/// The HTML twin of a draft's plain body: what a reply or forward sends so the
+/// quoted original keeps its formatting. `inline` are the original's `cid:`
+/// images, which the HTML still points at.
+pub struct HtmlPart {
+    pub html: String,
+    pub inline: Vec<InlineImage>,
+}
+
+pub struct InlineImage {
+    pub content_id: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// `text/plain` + `text/html`, the HTML wrapped in a `multipart/related` with
+/// its images when it has any (RFC 2387).
+fn alternative(plain: SinglePart, html: &HtmlPart) -> MultiPart {
+    let html_part = SinglePart::html(html.html.clone());
+    let alt = MultiPart::alternative().singlepart(plain);
+    if html.inline.is_empty() {
+        return alt.singlepart(html_part);
+    }
+    let mut related = MultiPart::related().singlepart(html_part);
+    for img in &html.inline {
+        let content_type = ContentType::parse(&img.mime_type)
+            .unwrap_or(ContentType::parse("application/octet-stream").unwrap());
+        let cid = img.content_id.trim_matches(|c| c == '<' || c == '>');
+        related = related.singlepart(
+            Attachment::new_inline(cid.to_string()).body(img.bytes.clone(), content_type),
+        );
+    }
+    alt.multipart(related)
+}
+
 pub struct OutgoingRefs {
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -65,11 +99,16 @@ pub struct OutgoingRefs {
 /// `allow_empty_recipients` is `true` only when storing a draft in the Drafts
 /// folder (a work-in-progress may legitimately have no `To` yet); the send path
 /// keeps it `false` so a message can never be submitted without a recipient.
+///
+/// `html`, when given, rides next to the plain body as a `multipart/alternative`
+/// (see [`HtmlPart`]); the plain text stays the body every client can fall
+/// back to.
 pub fn build_message(
     account: &Account,
     draft: &Draft,
     refs: &OutgoingRefs,
     attachments: &[(String, String, Vec<u8>)],
+    html: Option<&HtmlPart>,
     message_id: Option<&str>,
     allow_empty_recipients: bool,
 ) -> Result<Vec<u8>> {
@@ -129,13 +168,20 @@ pub fn build_message(
         builder = builder.references(refs.references.join(" "));
     }
 
+    // A real text/plain part, not `builder.body()`: that one emits neither
+    // MIME-Version nor Content-Type, so receivers fall back to US-ASCII and any
+    // non-ASCII text arrives as mojibake.
+    let plain = SinglePart::plain(draft.body.clone());
     let message = if attachments.is_empty() {
-        // A real text/plain part, not `builder.body()`: that one emits neither
-        // MIME-Version nor Content-Type, so receivers fall back to US-ASCII
-        // and any non-ASCII text arrives as mojibake.
-        builder.singlepart(SinglePart::plain(draft.body.clone()))
+        match html {
+            Some(html) => builder.multipart(alternative(plain, html)),
+            None => builder.singlepart(plain),
+        }
     } else {
-        let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()));
+        let mut multipart = match html {
+            Some(html) => MultiPart::mixed().multipart(alternative(plain, html)),
+            None => MultiPart::mixed().singlepart(plain),
+        };
         for (filename, mime_type, bytes) in attachments {
             let content_type = ContentType::parse(mime_type)
                 .unwrap_or(ContentType::parse("application/octet-stream").unwrap());
@@ -318,6 +364,7 @@ mod tests {
             bcc: String::new(),
             subject: "Hi".into(),
             body: "Body text".into(),
+            body_html: None,
             origin_message_id: None,
         }
     }
@@ -331,7 +378,7 @@ mod tests {
 
     #[test]
     fn plain_message_has_no_multipart() {
-        let raw = build_message(&account(), &draft(), &no_refs(), &[], None, false).unwrap();
+        let raw = build_message(&account(), &draft(), &no_refs(), &[], None, None, false).unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(!text.to_ascii_lowercase().contains("multipart/mixed"));
         assert!(text.contains("Body text"));
@@ -341,7 +388,7 @@ mod tests {
     fn plain_message_declares_utf8_and_round_trips() {
         let mut d = draft();
         d.body = "Perdoneu, però no sé si és gràfic. 你好，世界".into();
-        let raw = build_message(&account(), &d, &no_refs(), &[], None, false).unwrap();
+        let raw = build_message(&account(), &d, &no_refs(), &[], None, None, false).unwrap();
         let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
         assert!(text.contains("mime-version: 1.0"), "{text}");
         assert!(text.contains("charset=utf-8"), "{text}");
@@ -358,8 +405,16 @@ mod tests {
             "text/plain".to_string(),
             b"hello attachment".to_vec(),
         )];
-        let raw =
-            build_message(&account(), &draft(), &no_refs(), &attachments, None, false).unwrap();
+        let raw = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &attachments,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.to_ascii_lowercase().contains("multipart/mixed"));
         // The filename appears in the Content-Disposition of the attachment part.
@@ -375,10 +430,54 @@ mod tests {
             vec![0u8, 1, 2, 3],
         )];
         // Must not panic on an unparseable MIME type.
-        let raw =
-            build_message(&account(), &draft(), &no_refs(), &attachments, None, false).unwrap();
+        let raw = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &attachments,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("blob.bin"));
+    }
+
+    #[test]
+    fn html_twin_rides_as_an_alternative_with_its_images() {
+        let html = HtmlPart {
+            html: "<p><b>Quoted</b><img src=\"cid:Logo@x\"></p>".into(),
+            inline: vec![InlineImage {
+                content_id: "Logo@x".into(),
+                mime_type: "image/png".into(),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            }],
+        };
+        let attachments = vec![("a.txt".to_string(), "text/plain".to_string(), b"x".to_vec())];
+        let raw = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &attachments,
+            Some(&html),
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        for part in [
+            "multipart/mixed",
+            "multipart/alternative",
+            "multipart/related",
+            "text/plain",
+            "text/html",
+            "content-id: <logo@x>",
+        ] {
+            assert!(text.contains(part), "missing {part}");
+        }
+        // Plain text comes first: it is the fallback, HTML the preferred view.
+        assert!(text.find("text/plain").unwrap() < text.find("text/html").unwrap());
     }
 
     #[test]
@@ -388,6 +487,7 @@ mod tests {
             &draft(),
             &no_refs(),
             &[],
+            None,
             Some("skim-abc@example.com"),
             false,
         )
@@ -402,9 +502,9 @@ mod tests {
         let mut d = draft();
         d.to = String::new();
         // The send path refuses a recipient-less message.
-        assert!(build_message(&account(), &d, &no_refs(), &[], None, false).is_err());
+        assert!(build_message(&account(), &d, &no_refs(), &[], None, None, false).is_err());
         // Saving to the Drafts folder allows it (work-in-progress, no To yet).
-        let raw = build_message(&account(), &d, &no_refs(), &[], None, true).unwrap();
+        let raw = build_message(&account(), &d, &no_refs(), &[], None, None, true).unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("Body text"));
         // The throwaway envelope must not leak a To header into the draft.

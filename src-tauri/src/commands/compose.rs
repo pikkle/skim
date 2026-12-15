@@ -3,7 +3,7 @@ use crate::db::drafts::{self, Draft};
 use crate::db::{accounts as db_accounts, bodies};
 use crate::error::{Result, SkimError};
 use crate::mail::smtp::signature_block;
-use crate::mail::threading;
+use crate::mail::{quote, threading};
 use crate::state::AppState;
 use serde::Serialize;
 use serde_json::json;
@@ -91,7 +91,7 @@ pub async fn create_draft(state: State<'_, AppState>, account_id: Option<String>
     let body = signature_block(account.signature.as_deref());
     state
         .db
-        .call(move |conn| drafts::create(conn, &account.id, "new", None, "", "", &body))
+        .call(move |conn| drafts::create(conn, &account.id, "new", None, "", "", &body, None))
         .await
 }
 
@@ -331,8 +331,6 @@ pub async fn get_reply_template(
         Option<String>,
         Option<String>,
         Option<String>,
-        Option<String>,
-        i64,
     );
     let mode_for_db = mode.clone();
     state
@@ -341,24 +339,13 @@ pub async fn get_reply_template(
             use rusqlite::OptionalExtension;
             let row: Option<SourceRow> = conn
                 .query_row(
-                    "SELECT account_id, subject, from_name, from_addr, to_addrs, cc_addrs, date
+                    "SELECT account_id, subject, from_addr, to_addrs, cc_addrs
                      FROM messages WHERE id = ?1",
                     rusqlite::params![message_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((account_id, subject, from_name, from_addr, to_json, cc_json, date)) = row
-            else {
+            let Some((account_id, subject, from_addr, to_json, cc_json)) = row else {
                 return Ok(None);
             };
             let (account_email, signature): (String, Option<String>) = conn.query_row(
@@ -407,27 +394,14 @@ pub async fn get_reply_template(
                 format!("Re: {base}")
             };
 
-            // Quoted body.
-            let quoted = {
-                let body: Option<(Option<String>, Option<String>)> =
-                    bodies::get_body(conn, message_id)?;
-                let text = body.and_then(|(_, t)| t).unwrap_or_default();
-                let when = format_date(date);
-                let who = match (&from_name, &from_addr) {
-                    (Some(n), Some(a)) => format!("{n} <{a}>"),
-                    (_, Some(a)) => a.clone(),
-                    _ => "unknown sender".into(),
-                };
-                let mut q = format!("\n\nOn {when}, {who} wrote:\n");
-                for line in text.lines() {
-                    q.push_str("> ");
-                    q.push_str(line);
-                    q.push('\n');
-                }
-                q
-            };
-
+            // The quoted original, twice: as `> ` lines for the plain-text twin,
+            // and with its own formatting for the HTML composer.
+            let original = quote::original(conn, message_id)?;
+            let quoted = original.as_ref().map(|o| o.plain()).unwrap_or_default();
             let body = reply_body(signature.as_deref(), &quoted);
+            let body_html = original
+                .as_ref()
+                .map(|o| quote::reply_html(signature.as_deref(), o));
             let draft = drafts::create(
                 conn,
                 &account_id,
@@ -436,6 +410,7 @@ pub async fn get_reply_template(
                 &to_field,
                 &subject_field,
                 &body,
+                body_html.as_deref(),
             )?;
             Ok(Some(draft))
         })
@@ -642,30 +617,11 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
     Ok(draft)
 }
 
-fn format_date(unix: i64) -> String {
-    // RFC-ish absolute date for the quote header; avoids locale machinery.
-    let days = unix / 86400;
-    let (y, m, d) = civil_from_days(days);
-    let secs = unix % 86400;
-    format!(
-        "{y}-{m:02}-{d:02} {:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60
-    )
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    // Howard Hinnant's algorithm.
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
+/// Clean HTML pasted into the composer — from Word, Outlook, a web page — down
+/// to what a mail may carry, the same allowlist the reader and the send path use.
+#[tauri::command]
+pub fn sanitize_paste(html: String) -> String {
+    crate::mail::sanitize::sanitize_outgoing_html(&html)
 }
 
 #[tauri::command]

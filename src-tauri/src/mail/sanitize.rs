@@ -161,7 +161,62 @@ pub fn sanitize_email_html(
 ) -> SanitizedHtml {
     let blocked = Arc::new(AtomicUsize::new(0));
     let blocked_in_filter = blocked.clone();
+    let html = clean_html(html, move |src| {
+        // The scheme is case-insensitive, the content id is not: keep its
+        // spelling, or Outlook's mixed-case ids never match.
+        if let Some(cid) = cid_of(src) {
+            return Some(cid_url(message_id, cid));
+        }
+        let lower = src.to_lowercase();
+        if lower.starts_with("data:image/") {
+            return Some(src.to_string());
+        }
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if allow_remote_images {
+                return Some(src.to_string());
+            }
+            blocked_in_filter.fetch_add(1, Ordering::Relaxed);
+            return Some(String::new());
+        }
+        None
+    });
+    SanitizedHtml {
+        html,
+        blocked_images: blocked.load(Ordering::Relaxed),
+    }
+}
 
+/// Sanitize a received HTML body for quoting in an outgoing reply or forward.
+/// Same allowlist as the reader, but image sources stay what they were: `cid:`
+/// parts travel with the message, and remote images are the recipient's
+/// client's business, not ours to block.
+pub fn sanitize_outgoing_html(html: &str) -> String {
+    clean_html(html, |src| {
+        if let Some(cid) = cid_of(src) {
+            return Some(format!("cid:{cid}"));
+        }
+        let lower = src.to_lowercase();
+        (lower.starts_with("data:image/")
+            || lower.starts_with("http://")
+            || lower.starts_with("https://"))
+        .then(|| src.to_string())
+    })
+}
+
+/// The content id of a `cid:` image source, spelling kept.
+pub fn cid_of(src: &str) -> Option<&str> {
+    let src = src.trim();
+    src.get(..4)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+        .map(|_| src[4..].trim())
+}
+
+/// The shared ammonia pass. `img_src` decides what an image source becomes
+/// (already trimmed); `None` drops the attribute.
+fn clean_html(
+    html: &str,
+    img_src: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) -> String {
     let tags: HashSet<&str> = [
         "a",
         "abbr",
@@ -245,37 +300,12 @@ pub fn sanitize_email_html(
                 return None;
             }
             if element == "img" && attribute == "src" {
-                let trimmed = value.trim();
-                // The scheme is case-insensitive, the content id is not: keep
-                // its spelling, or Outlook's mixed-case ids never match.
-                if let Some(cid) = trimmed
-                    .get(..4)
-                    .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
-                    .map(|_| &trimmed[4..])
-                {
-                    return Some(Cow::Owned(cid_url(message_id, cid.trim())));
-                }
-                let lower = trimmed.to_lowercase();
-                if lower.starts_with("data:image/") {
-                    return Some(Cow::Owned(value.to_string()));
-                }
-                if lower.starts_with("http://") || lower.starts_with("https://") {
-                    if allow_remote_images {
-                        return Some(Cow::Owned(value.to_string()));
-                    }
-                    blocked_in_filter.fetch_add(1, Ordering::Relaxed);
-                    return Some(Cow::Borrowed(""));
-                }
-                return None;
+                return img_src(value.trim()).map(Cow::Owned);
             }
             Some(Cow::Borrowed(value))
         });
 
-    let html = builder.clean(html).to_string();
-    SanitizedHtml {
-        html,
-        blocked_images: blocked.load(Ordering::Relaxed),
-    }
+    builder.clean(html).to_string()
 }
 
 /// Render a plain-text body as safe HTML: escape, linkify, preserve wrapping.
@@ -288,7 +318,7 @@ pub fn text_to_html(text: &str) -> String {
     format!("<pre class=\"skim-plain\">{linkified}</pre>")
 }
 
-fn linkify(text: &str) -> String {
+pub(crate) fn linkify(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find("http") {

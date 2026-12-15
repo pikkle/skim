@@ -8,7 +8,9 @@
   import { createSlowStart } from "../lib/slow-start.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import type { Account, Draft, DraftAttachment } from "../lib/types";
+  import { splitTail } from "../lib/rich-text";
   import AddressInput from "./AddressInput.svelte";
+  import RichEditor from "./RichEditor.svelte";
   import WindowControls from "./WindowControls.svelte";
 
   let {
@@ -30,6 +32,7 @@
   } = $props();
 
   let draft = $state<Draft | null>(null);
+  let editor = $state<RichEditor | null>(null);
   let showCc = $state(false);
   let sending = $state(false);
   let error = $state("");
@@ -70,7 +73,9 @@
       // with the unsaved words rewritten away.
       const moved = await api.setDraftAccount(draft.id, accountId, draft.body);
       draft.accountId = accountId;
-      draft.body = moved.body;
+      // A fresh compose's tail is only its signature: swap it in the editor,
+      // which hands the new HTML and text back through onchange.
+      editor?.setTailText(splitTail(moved.body)[1]);
     } catch (e) {
       error = errorMessage(e);
     }
@@ -189,11 +194,6 @@
   let aiBusy = $state(false);
   let cancelAi: (() => void) | null = null;
   const slowStart = createSlowStart();
-  /** The RFC 3676 sign-off delimiter Rust puts above a signature — the marker
-   *  that tells the co-author where the user's own words stop. */
-  const SIG_MARK = "\n\n-- \n";
-  /** Signature and quoted original, preserved below AI-generated text. */
-  let quotedTail = "";
 
   // The AI drafting session: one shared conversation the user refines turn by
   // turn. User turns are instructions; assistant turns are the drafts the AI
@@ -228,20 +228,6 @@
     void ai.refresh().then(() => (aiAvailable = ai.keyPresent));
   });
 
-  /** Split the body into the part being written and the tail that must survive
-   *  a rewrite: the signature block, the quoted original, or both. The AI
-   *  co-author replaces everything above the split and nothing below it. */
-  function splitTail(body: string): [string, string] {
-    const quote = body.indexOf("\n\nOn ");
-    const marks = [
-      body.indexOf(SIG_MARK),
-      quote >= 0 && body.slice(quote).includes(" wrote:\n") ? quote : -1,
-    ].filter((i) => i >= 0);
-    if (marks.length === 0) return [body, ""];
-    const idx = Math.min(...marks);
-    return [body.slice(0, idx), body.slice(idx)];
-  }
-
   /** Push an instruction into the session and stream the revised draft.
    *  `fromInput` marks instructions typed into the box (as opposed to the tone
    *  chips) so we can clear that box — but only once a draft actually lands. */
@@ -253,8 +239,8 @@
     // Respect manual edits: sync what the user currently sees back into the last
     // assistant turn, so the AI revises exactly that. For new mail the turn
     // carries the subject header too, so a hand-edited subject is fed back.
-    const [current, tail] = splitTail(draft.body);
-    quotedTail = tail;
+    // The editor's tail — signature and quoted original — is never touched.
+    const current = editor?.getTopText() ?? "";
     if (current.trim()) {
       const synced = isReply
         ? current.trim()
@@ -275,7 +261,7 @@
     cancelAi?.();
     aiBusy = true;
     error = "";
-    draft.body = quotedTail;
+    editor?.setTopText("");
     slowStart.arm();
     let streamed = "";
     // The pending instruction rides along with the settled history for the
@@ -307,7 +293,7 @@
             body = parsed.body;
             if (subjectAuto && parsed.subject !== null) draft.subject = parsed.subject;
           }
-          draft.body = quotedTail ? `${body}\n${quotedTail}` : body;
+          editor?.setTopText(body);
         },
         done: () => {
           slowStart.clear();
@@ -322,7 +308,6 @@
             // Nothing usable came back — leave the instruction sitting in the
             // input (never committed, never cleared) and just say so.
             error = t("ai.empty_response");
-            if (draft && quotedTail && !draft.body) draft.body = quotedTail;
           }
           aiBusy = false;
           scheduleSave();
@@ -333,7 +318,6 @@
           error = message;
           // The instruction was never committed or cleared, so it's still in
           // the input for the user to retry or fix — nothing to roll back.
-          if (draft && quotedTail && !draft.body) draft.body = quotedTail;
         },
       },
     );
@@ -356,17 +340,14 @@
     const turn = convo[ai];
     if (!turn || turn.role !== "assistant") return;
 
-    // Preserve whatever quoted original is currently below the editable text.
-    const [, tail] = splitTail(draft.body);
-    quotedTail = tail;
-
+    // The quoted original below the editable text stays as it is.
     let body = turn.content;
     if (!isReply) {
       const parsed = parseDraft(turn.content);
       body = parsed.body;
       if (subjectAuto && parsed.subject !== null) draft.subject = parsed.subject;
     }
-    draft.body = tail ? `${body}\n${tail}` : body;
+    editor?.setTopText(body);
 
     // Truncate: keep this variant as the new head, discard all following iterations.
     convo = convo.slice(0, ai + 1);
@@ -653,13 +634,21 @@
       </label>
     </div>
 
-    <textarea
-      class="body"
-      bind:value={draft.body}
-      oninput={scheduleSave}
-      placeholder={t("compose.body_placeholder")}
-      spellcheck="true"
-    ></textarea>
+    {#key draft.id}
+      <RichEditor
+        bind:this={editor}
+        html={draft.bodyHtml}
+        text={draft.body}
+        cidBase={draft.replyToMessageId}
+        placeholder={t("compose.body_placeholder")}
+        onchange={(html, text) => {
+          if (!draft) return;
+          draft.bodyHtml = html;
+          draft.body = text;
+          scheduleSave();
+        }}
+      />
+    {/key}
 
     {#if attachments.length > 0}
       <div class="attach-row">
@@ -769,19 +758,6 @@
   }
   .cc-toggle:hover {
     color: var(--text);
-  }
-
-  .body {
-    flex: 1;
-    resize: none;
-    /* Each line runs (and aligns) the way its own first letter does, so a
-       Persian reply above an English quote reads right in both. */
-    unicode-bidi: plaintext;
-    padding: 16px 20px;
-    font-size: 14px;
-    line-height: 1.6;
-    user-select: text;
-    cursor: text;
   }
 
   /* AI drafting bar — violet accent reserved for AI */

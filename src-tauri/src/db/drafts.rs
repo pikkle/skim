@@ -14,7 +14,14 @@ pub struct Draft {
     pub cc: String,
     pub bcc: String,
     pub subject: String,
+    /// Plain-text twin of `body_html`: the text/plain part, previews, and what
+    /// the AI co-author reads.
     pub body: String,
+    /// The composer's formatted body. `None` for drafts from before the HTML
+    /// composer and for ones opened from the server's Drafts folder; the
+    /// composer then starts from `body`.
+    #[serde(default)]
+    pub body_html: Option<String>,
     /// The local `messages.id` this draft mirrors, when it was opened from the
     /// IMAP Drafts folder; `None` for ordinary local-only drafts. Set once at
     /// creation and never overwritten by `update`.
@@ -33,12 +40,14 @@ fn row_to_draft(r: &rusqlite::Row) -> rusqlite::Result<Draft> {
         subject: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
         body: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
         origin_message_id: r.get(9)?,
+        body_html: r.get(10)?,
     })
 }
 
 const COLS: &str = "id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs, \
-     subject, body_text, origin_message_id";
+     subject, body_text, origin_message_id, body_html";
 
+#[allow(clippy::too_many_arguments)]
 pub fn create(
     conn: &Connection,
     account_id: &str,
@@ -47,12 +56,13 @@ pub fn create(
     to: &str,
     subject: &str,
     body: &str,
+    body_html: Option<&str>,
 ) -> rusqlite::Result<Draft> {
     conn.execute(
         "INSERT INTO drafts (account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                             subject, body_text, updated_at)
-         VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?6, unixepoch())",
-        params![account_id, reply_to, mode, to, subject, body],
+                             subject, body_text, body_html, updated_at)
+         VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?6, ?7, unixepoch())",
+        params![account_id, reply_to, mode, to, subject, body, body_html],
     )?;
     let id = conn.last_insert_rowid();
     get(conn, id).map(|d| d.expect("just inserted"))
@@ -184,7 +194,7 @@ pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<Draft>> {
 pub fn update(conn: &Connection, draft: &Draft) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE drafts SET to_addrs = ?2, cc_addrs = ?3, bcc_addrs = ?4, subject = ?5,
-                           body_text = ?6, updated_at = unixepoch()
+                           body_text = ?6, body_html = ?7, updated_at = unixepoch()
          WHERE id = ?1",
         params![
             draft.id,
@@ -192,7 +202,8 @@ pub fn update(conn: &Connection, draft: &Draft) -> rusqlite::Result<()> {
             draft.cc,
             draft.bcc,
             draft.subject,
-            draft.body
+            draft.body,
+            draft.body_html
         ],
     )?;
     Ok(())

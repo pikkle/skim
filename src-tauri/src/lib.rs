@@ -368,6 +368,7 @@ pub fn run() {
             commands::compose::edit_draft,
             commands::compose::delete_draft,
             commands::compose::get_reply_template,
+            commands::compose::sanitize_paste,
             commands::compose::send_draft,
             commands::compose::open_compose_window,
             commands::compose::suggest_addresses,

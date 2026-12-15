@@ -5,6 +5,7 @@ pub mod imap_client;
 pub mod lang;
 pub mod oauth;
 pub mod parse;
+pub mod quote;
 pub mod sanitize;
 pub mod smtp;
 pub mod suspicion;
